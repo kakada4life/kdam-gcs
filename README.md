@@ -26,6 +26,7 @@ it listens on WiFi automatically.
 | Link | How |
 |---|---|
 | USB (auto) | Flight controller or telemetry radio by USB (Linux `/dev/ttyACM*`, `/dev/ttyUSB*`; Windows `COMn`) at 115200 / 57600 baud. Bluetooth COM ports are skipped in auto mode but can be picked by hand. |
+| Bluetooth serial | FCs with built-in Bluetooth or HC-05/HC-06 modules (Classic SPP). Pair it in the system Bluetooth settings first, then pick it under Connection > Serial port. On Windows it shows up as a COM port. On Linux the app connects straight to the paired device, so no `rfcomm bind` or root is needed. |
 | WiFi / UDP | Any MAVLink WiFi bridge on UDP, e.g. an ESP32 bridge (default address 192.168.4.1, app listens on 14550, sends to 14555) |
 | TCP | Connects out to a MAVLink TCP server, e.g. SITL `tcp:5760` |
 

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/bluetooth_service.dart';
 import '../../services/win_serial.dart';
+import '../../services/linux_rfcomm.dart';
 import 'gcs_ui.dart';
 
 enum LinkKind { auto, serial, udp, tcp }
@@ -38,7 +39,9 @@ class LinkChoice {
 
   String get label => switch (kind) {
         LinkKind.auto => BluetoothService.isDesktop ? 'Auto (USB)' : 'Auto (WiFi)',
-        LinkKind.serial => '$port @ $baud',
+        LinkKind.serial => LinuxRfcomm.isBtPort(port)
+            ? '${LinuxRfcomm.names[port] ?? port.substring(3)} (Bluetooth)'
+            : '$port @ $baud',
         LinkKind.udp => 'UDP :$netPort',
         LinkKind.tcp => 'TCP $host:$netPort',
       };
@@ -46,7 +49,7 @@ class LinkChoice {
 
 /// Connection picker dialog. Returns null if cancelled.
 Future<LinkChoice?> pickLink(BuildContext context, LinkChoice current) async {
-  final ports = await BluetoothService.serialPorts();
+  final ports = await BluetoothService.serialPorts(includeBluetooth: true);
   if (!context.mounted) return null;
   return showDialog<LinkChoice>(
     context: context,
@@ -77,6 +80,12 @@ class _LinkDialogState extends State<_LinkDialog> {
       text: widget.current.kind == LinkKind.tcp ? widget.current.host : '127.0.0.1');
   late final _tcpPort = TextEditingController(
       text: '${widget.current.kind == LinkKind.tcp ? widget.current.netPort : 5760}');
+
+  static String _portLabel(String p) {
+    if (LinuxRfcomm.isBtPort(p)) return '${LinuxRfcomm.names[p] ?? p.substring(3)} (Bluetooth)';
+    if (WinSerial.bluetoothPorts.contains(p)) return '$p (Bluetooth)';
+    return p;
+  }
 
   static const _bauds = [57600, 115200, 230400, 460800, 921600];
 
@@ -203,7 +212,7 @@ class _LinkDialogState extends State<_LinkDialog> {
                               _dropdown<String>(
                                   _port,
                                   widget.ports,
-                                  (p) => WinSerial.bluetoothPorts.contains(p) ? '$p (Bluetooth)' : p,
+                                  _portLabel,
                                   (v) => setState(() => _port = v)),
                               const SizedBox(width: 16),
                               _dropdown<int>(_baud, _bauds, (b) => '$b',

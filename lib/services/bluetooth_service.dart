@@ -5,6 +5,7 @@ import '../utils/vehicle_modes.dart';
 import 'package:latlong2/latlong.dart';
 import '../utils/mavlink_parser.dart';
 import 'win_serial.dart';
+import 'linux_rfcomm.dart';
 
 /// Drone link over WiFi/UDP through the ESP32-C3 "DroneLink" bridge
 /// (~/Documents/drone_link_esp32c3). The class keeps its old name so the
@@ -31,6 +32,7 @@ class BluetoothService {
   // USB serial transport (Linux desktop): LoRa ground unit or FC on USB.
   RandomAccessFile? _serialOut;
   WinSerial? _win; // Windows COM port
+  LinuxRfcomm? _bt; // Linux Bluetooth serial (SPP), no rfcomm bind needed
   StreamSubscription<List<int>>? _serialSub;
   String _linkName = '';
   InternetAddress? _remoteAddr;
@@ -56,20 +58,28 @@ class BluetoothService {
   String get linkName => _linkName;
 
   /// Serial ports that could carry MAVLink (desktop only).
-  /// Linux: /dev/ttyACM*, /dev/ttyUSB*. Windows: COMn from the registry.
-  static Future<List<String>> serialPorts() async {
+  /// Linux: /dev/ttyACM*, /dev/ttyUSB*, /dev/rfcomm*, plus (with
+  /// [includeBluetooth]) paired Bluetooth serial devices as "bt:MAC".
+  /// Windows: COMn from the registry (Bluetooth SPP devices are COM ports there).
+  static Future<List<String>> serialPorts({bool includeBluetooth = false}) async {
     if (Platform.isWindows) return WinSerial.ports();
     if (!Platform.isLinux) return [];
+    List<String> tty;
     try {
-      return Directory('/dev')
+      tty = Directory('/dev')
           .listSync()
           .map((e) => e.path)
-          .where((p) => p.startsWith('/dev/ttyACM') || p.startsWith('/dev/ttyUSB'))
+          .where((p) =>
+              p.startsWith('/dev/ttyACM') ||
+              p.startsWith('/dev/ttyUSB') ||
+              (includeBluetooth && p.startsWith('/dev/rfcomm')))
           .toList()
         ..sort();
     } catch (_) {
-      return [];
+      tty = [];
     }
+    if (includeBluetooth) tty.addAll(await LinuxRfcomm.paired());
+    return tty;
   }
 
   static bool get isDesktop =>
@@ -148,6 +158,7 @@ class BluetoothService {
   Future<bool> connectSerial(String path, {int baud = 115200}) async {
     disconnect();
     if (Platform.isWindows) return _connectWin(path, baud);
+    if (LinuxRfcomm.isBtPort(path)) return _connectBt(path);
     try {
       // raw 8N1, no echo, no line editing, keep DTR on close (no board reset)
       final r = await Process.run(
@@ -182,6 +193,42 @@ class BluetoothService {
       return true;
     } catch (e) {
       print("serial $path: $e");
+      disconnect();
+      return false;
+    }
+  }
+
+  Future<bool> _connectBt(String port) async {
+    try {
+      _gotData = false;
+      _mav = MavLinkStreamParser(onMessage: (msg) {
+        _gotData = true;
+        _deliver(msg);
+      });
+      final b = await LinuxRfcomm.open(port);
+      _bt = b;
+      b.stream.listen(
+        (chunk) {
+          _lastRx = DateTime.now();
+          _onDataReceived(chunk);
+        },
+        onDone: () {
+          if (identical(_bt, b)) _linkLost();
+        },
+      );
+      _linkName = 'Bluetooth ${LinuxRfcomm.names[port] ?? port.substring(3)}';
+      _startHeartbeat();
+      for (int i = 0; i < 50 && !_gotData; i++) {
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+      if (!_gotData) {
+        disconnect();
+        return false;
+      }
+      _startSession();
+      return true;
+    } catch (e) {
+      print("bluetooth $port: $e");
       disconnect();
       return false;
     }
@@ -310,6 +357,15 @@ class BluetoothService {
   }
 
   void _write(Uint8List bytes) {
+    final bt = _bt;
+    if (bt != null) {
+      try {
+        bt.write(bytes);
+      } catch (_) {
+        _linkLost();
+      }
+      return;
+    }
     final w = _win;
     if (w != null) {
       try {
@@ -923,10 +979,13 @@ class BluetoothService {
     final w = _win;
     _win = null;
     w?.close();
+    final bt = _bt;
+    _bt = null;
+    bt?.close();
   }
 
   bool get isConnected =>
-      _socket != null || _tcp != null || _serialOut != null || _win != null;
+      _socket != null || _tcp != null || _serialOut != null || _win != null || _bt != null;
 
   void dispose() {
     _telemetryController.close();
