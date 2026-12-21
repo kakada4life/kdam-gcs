@@ -17,6 +17,8 @@ class BluetoothService {
   static const int localPort = 14550; // we listen here (same as QGC)
 
   RawDatagramSocket? _socket;
+  Socket? _tcp; // MAVLink over TCP (SITL tcp:5760, WiFi bridges in TCP mode)
+  StreamSubscription<Uint8List>? _tcpSub;
 
   // The vehicle we talk to: learned from the first vehicle HEARTBEAT, so any
   // ArduPilot FC works whatever its SYSID_THISMAV. Commands go to tSys/tComp
@@ -70,11 +72,24 @@ class BluetoothService {
     }
   }
 
-  /// Tries every USB serial port (desktop), then WiFi. First one with MAVLink wins.
+  static bool get isDesktop =>
+      Platform.isLinux || Platform.isWindows || Platform.isMacOS;
+
+  /// Automatic connection.
+  ///
+  /// Desktop: USB serial ports ONLY. No network socket is opened, so USB
+  /// users never get a firewall prompt (Windows Defender asks as soon as an
+  /// app listens on the network). WiFi UDP / TCP are opened only when the user
+  /// picks them ([connect], [connectTcp]).
+  /// Mobile: WiFi UDP, the only link there.
   Future<bool> connectAuto() async {
     // dev builds with --dart-define=DRONE_HOST=... try that host first (simulator)
     if (const bool.hasEnvironment('DRONE_HOST') && await connect()) return true;
+    if (!isDesktop) return connect();
     for (final port in await serialPorts()) {
+      // Bluetooth virtual COM ports can block for seconds on open; they stay
+      // selectable in the connection menu but are skipped here.
+      if (WinSerial.bluetoothPorts.contains(port)) continue;
       // USB-native boards (ttyACM) ignore the baud rate; USB-serial adapters
       // and SiK radios (ttyUSB) are usually 57600, sometimes 115200.
       // Windows can't tell them apart (all COMn), so it tries both.
@@ -83,7 +98,49 @@ class BluetoothService {
         if (await connectSerial(port, baud: baud)) return true;
       }
     }
-    return connect();
+    return false;
+  }
+
+  /// MAVLink over TCP (client): SITL "tcp:5760", ESP bridges in TCP mode...
+  /// Only an outgoing connection, so no firewall prompt.
+  Future<bool> connectTcp(String host, int port) async {
+    disconnect();
+    try {
+      _gotData = false;
+      _mav = MavLinkStreamParser(onMessage: (msg) {
+        _gotData = true;
+        _deliver(msg);
+      });
+      final sock = await Socket.connect(host, port, timeout: const Duration(seconds: 3));
+      sock.setOption(SocketOption.tcpNoDelay, true);
+      _tcp = sock;
+      _tcpSub = sock.listen(
+        (chunk) {
+          _lastRx = DateTime.now();
+          _onDataReceived(chunk);
+        },
+        onError: (_) => _linkLost(),
+        onDone: () {
+          if (identical(_tcp, sock)) _linkLost();
+        },
+        cancelOnError: true,
+      );
+      _linkName = 'TCP $host:$port';
+      _startHeartbeat();
+      for (int i = 0; i < 50 && !_gotData; i++) {
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+      if (!_gotData) {
+        disconnect();
+        return false;
+      }
+      _startSession();
+      return true;
+    } catch (e) {
+      print("TCP $host:$port: $e");
+      disconnect();
+      return false;
+    }
   }
 
   /// Opens a USB serial port (LoRa ground unit, FC on USB, SiK radio...).
@@ -189,9 +246,14 @@ class BluetoothService {
     requestDataStreams();
   }
 
-  /// Connects to the bridge. Returns true once the drone's MAVLink data
-  /// arrives (within 5 s); false if nothing is heard.
-  Future<bool> connect([String host = defaultHost]) async {
+  /// WiFi / UDP: listens on [listenPort] (14550, like QGC) and talks to
+  /// [host] (the DroneLink bridge by default) until the first packet tells us
+  /// who is really sending. Returns true once MAVLink arrives (within 5 s).
+  ///
+  /// This is the only listening socket in the app, and it is opened only
+  /// here: on desktop only when the user picks WiFi/UDP. A loopback host
+  /// (SITL on this PC) binds 127.0.0.1 only, which needs no firewall rule.
+  Future<bool> connect([String host = defaultHost, int listenPort = localPort]) async {
     disconnect();
     try {
       _mav = MavLinkStreamParser(onMessage: _deliver);
@@ -199,8 +261,10 @@ class BluetoothService {
       _remoteAddr = InternetAddress(host);
       _remotePort = bridgePort;
       _gotData = false;
-      _socket = await RawDatagramSocket.bind(
-          InternetAddress.anyIPv4, localPort,
+      final local = _remoteAddr!.isLoopback
+          ? InternetAddress.loopbackIPv4
+          : InternetAddress.anyIPv4; // a drone on the network must reach us
+      _socket = await RawDatagramSocket.bind(local, listenPort,
           reuseAddress: true);
       _socket!.broadcastEnabled = true;
 
@@ -210,7 +274,7 @@ class BluetoothService {
           Datagram? d;
           while ((d = _socket?.receive()) != null) {
             // Reply to whoever sends us MAVLink (the bridge).
-            if (!_gotData) _linkName = 'WiFi ${d!.address.address}';
+            if (!_gotData) _linkName = 'UDP ${d!.address.address}';
             _remoteAddr = d!.address;
             _remotePort = d.port;
             _gotData = true;
@@ -223,7 +287,7 @@ class BluetoothService {
         },
       );
 
-      _linkName = 'WiFi $host';
+      _linkName = 'UDP $host';
       _startHeartbeat();
 
       // Wait up to 5 s for the drone to answer.
@@ -253,6 +317,11 @@ class BluetoothService {
       } catch (_) {
         _linkLost();
       }
+      return;
+    }
+    final t = _tcp;
+    if (t != null) {
+      t.add(bytes);
       return;
     }
     final out = _serialOut;
@@ -841,6 +910,10 @@ class BluetoothService {
     _linkWatchdog = null;
     _socket?.close();
     _socket = null;
+    _tcpSub?.cancel();
+    _tcpSub = null;
+    _tcp?.destroy();
+    _tcp = null;
     _serialSub?.cancel();
     _serialSub = null;
     try {
@@ -852,7 +925,8 @@ class BluetoothService {
     w?.close();
   }
 
-  bool get isConnected => _socket != null || _serialOut != null || _win != null;
+  bool get isConnected =>
+      _socket != null || _tcp != null || _serialOut != null || _win != null;
 
   void dispose() {
     _telemetryController.close();

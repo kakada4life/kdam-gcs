@@ -1,4 +1,4 @@
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, exit;
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -24,6 +24,8 @@ import '../models/drone_state.dart';
 import '../widgets/flight/attitude_indicator.dart';
 import '../widgets/flight/slide_to_confirm.dart';
 import '../widgets/flight/gcs_ui.dart';
+import '../widgets/flight/link_picker.dart';
+import '../services/installer.dart';
 
 /// Main flight screen: full-screen map with HUD overlays, in the style of
 /// commercial drone apps.
@@ -51,6 +53,8 @@ class _HomePageState extends State<HomePage> {
   final ValueNotifier<double> _lonNotifier = ValueNotifier(104.9282);
 
   bool _connecting = false;
+  LinkChoice _link = const LinkChoice.auto();
+  DateTime _nextAutoTry = DateTime.fromMillisecondsSinceEpoch(0);
   bool _manualDisconnect = false; // user pressed disconnect: stop auto-connect
   bool _follow = true;
   bool _satellite = true;
@@ -67,12 +71,19 @@ class _HomePageState extends State<HomePage> {
     _state.addListener(_onState);
     _params.addListener(_onParams);
     _voice; // start listening
+    // desktop zip / tarball run: offer to install (Start menu / app menu)
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (await Installer.shouldPrompt() && mounted) _offerInstall();
+    });
     // once a second: refresh clock-based values (flight time, link age)
     // and keep trying to connect until the drone answers
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() {});
-      if (!_state.connected && !_connecting && !_manualDisconnect) {
+      if (!_state.connected &&
+          !_connecting &&
+          !_manualDisconnect &&
+          DateTime.now().isAfter(_nextAutoTry)) {
         _connect(auto: true);
       }
     });
@@ -125,8 +136,17 @@ class _HomePageState extends State<HomePage> {
     setState(() => _connecting = true);
     await _telemetrySub?.cancel();
     _telemetrySub = null;
-    final ok = await _bluetooth.connectAuto();
+    final link = _link;
+    final ok = switch (link.kind) {
+      LinkKind.auto => await _bluetooth.connectAuto(),
+      LinkKind.serial => await _bluetooth.connectSerial(link.port, baud: link.baud),
+      LinkKind.udp => await _bluetooth.connect(link.host, link.netPort),
+      LinkKind.tcp => await _bluetooth.connectTcp(link.host, link.netPort),
+    };
     if (!mounted) return;
+    // nothing found: wait a few seconds before scanning again (scanning every
+    // second kept the CPU busy and the ports churning)
+    _nextAutoTry = DateTime.now().add(const Duration(seconds: 3));
     setState(() => _connecting = false);
     if (ok) {
       _state.setConnected(true);
@@ -148,11 +168,100 @@ class _HomePageState extends State<HomePage> {
       });
     } else if (!auto) {
       _toast(
-          (Platform.isLinux || Platform.isWindows)
-              ? 'No drone data. Plug in the LoRa ground unit / FC by USB, or join the drone WiFi.'
-              : 'No drone data. Join the drone\'s WiFi (DroneLink, or any MAVLink WiFi on UDP 14550) and power the FC.',
+          switch (link.kind) {
+            LinkKind.serial => 'No MAVLink on ${link.port} @ ${link.baud}.',
+            LinkKind.udp => 'No MAVLink on UDP ${link.netPort}. Is this PC on the drone WiFi?',
+            LinkKind.tcp => 'No MAVLink from ${link.host}:${link.netPort}.',
+            _ => null,
+          } ??
+          ((Platform.isLinux || Platform.isWindows)
+              ? 'No drone data. Plug in the LoRa ground unit / FC by USB, or pick WiFi/UDP in Connection.'
+              : 'No drone data. Join the drone\'s WiFi (DroneLink, or any MAVLink WiFi on UDP 14550) and power the FC.'),
           GcsUi.danger);
     }
+  }
+
+  /// "Install KDAM GCS?" dialog: copies the app to a fixed folder and adds a
+  /// Start-menu / app-menu entry so it shows up in search.
+  Future<void> _offerInstall({bool fromMenu = false}) async {
+    final win = Platform.isWindows;
+    bool desktopIcon = false;
+    final where = win ? 'the Start menu' : 'the app menu';
+    final answer = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          backgroundColor: GcsUi.bg,
+          title: const Text('Install KDAM GCS?', style: TextStyle(color: Colors.white)),
+          content: SizedBox(
+            width: 420,
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              if (Installer.runningFromTemp)
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 10),
+                  child: Text(
+                      'It looks like the app is running from a temporary folder (inside a zip). '
+                      'Installing copies it out so it keeps working.',
+                      style: TextStyle(color: GcsUi.warn)),
+                ),
+              Text(
+                  'Copies the app to\n${Installer.installDir}\nand adds it to $where, '
+                  'so you can open it from ${win ? 'Windows search' : 'the app search'}. '
+                  'No admin rights needed.',
+                  style: const TextStyle(color: GcsUi.muted)),
+              if (win)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: desktopIcon,
+                  activeColor: GcsUi.accent,
+                  onChanged: (v) => setD(() => desktopIcon = v ?? false),
+                  title: const Text('Also add a desktop icon', style: TextStyle(color: Colors.white)),
+                ),
+            ]),
+          ),
+          actions: [
+            if (!fromMenu)
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'never'),
+                  child: const Text("Don't ask again", style: TextStyle(color: GcsUi.muted))),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Not now', style: TextStyle(color: GcsUi.muted))),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, 'install'),
+              style: ElevatedButton.styleFrom(backgroundColor: GcsUi.accent, foregroundColor: Colors.black),
+              child: const Text('INSTALL', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (answer == 'never') await Installer.neverAsk();
+    if (answer != 'install' || !mounted) return;
+    try {
+      final relaunch = await Installer.install(desktopShortcut: desktopIcon);
+      if (!mounted) return;
+      setState(() {});
+      if (relaunch) {
+        _bluetooth.disconnect(); // free the serial port for the new copy
+        await Installer.relaunchInstalled();
+        exit(0);
+      }
+      _toast('Installed: search for "KDAM GCS" in $where.', GcsUi.ok);
+    } catch (e) {
+      if (mounted) _toast('Install failed: $e', GcsUi.danger);
+    }
+  }
+
+  Future<void> _chooseLink() async {
+    final choice = await pickLink(context, _link);
+    if (choice == null || !mounted) return;
+    setState(() {
+      _link = choice;
+      _manualDisconnect = false;
+      _nextAutoTry = DateTime.fromMillisecondsSinceEpoch(0);
+    });
+    if (!_connecting && !_state.connected) _connect();
   }
 
   void _toast(String msg, Color color) {
@@ -420,7 +529,8 @@ class _HomePageState extends State<HomePage> {
           final size = MediaQuery.of(context).size;
           final hudSize = math.min(size.shortestSide * 0.42, 250.0);
           return Stack(children: [
-            Positioned.fill(child: _buildMap()),
+            // separate layers: the HUD repaints 15x/s, the map tiles don't need to
+            Positioned.fill(child: RepaintBoundary(child: _buildMap())),
             // dark vignette at top and bottom so the HUD stays readable
             const Positioned.fill(
               child: IgnorePointer(
@@ -459,11 +569,13 @@ class _HomePageState extends State<HomePage> {
             Positioned(
               left: 12,
               bottom: 12,
-              child: AttitudeIndicator(
-                roll: _state.roll,
-                pitch: _state.pitch,
-                heading: _state.heading,
-                size: hudSize,
+              child: RepaintBoundary(
+                child: AttitudeIndicator(
+                  roll: _state.roll,
+                  pitch: _state.pitch,
+                  heading: _state.heading,
+                  size: hudSize,
+                ),
               ),
             ),
             Positioned(
@@ -918,13 +1030,23 @@ class _HomePageState extends State<HomePage> {
                 fontWeight: FontWeight.w700)),
         const SizedBox(height: 6),
         Text(
-            (Platform.isLinux || Platform.isWindows)
-                ? 'Plug the LoRa ground unit or the flight controller into USB, '
-                    'or join the drone WiFi. The app connects automatically.'
-                : 'Join the DroneLink WiFi and power the flight controller. '
-                    'The app connects automatically.',
+            switch (_link.kind) {
+              LinkKind.auto => BluetoothService.isDesktop
+                  ? 'Plug the LoRa ground unit or the flight controller into USB. '
+                      'The app connects automatically. For WiFi, pick WiFi / UDP below.'
+                  : 'Join the DroneLink WiFi and power the flight controller. '
+                      'The app connects automatically.',
+              _ => 'Trying ${_link.label}...',
+            },
             textAlign: TextAlign.center,
             style: TextStyle(color: GcsUi.muted)),
+        const SizedBox(height: 12),
+        TextButton.icon(
+          onPressed: _chooseLink,
+          icon: const Icon(Icons.settings_input_component, size: 18, color: GcsUi.accent),
+          label: Text('Connection: ${_link.label}',
+              style: const TextStyle(color: GcsUi.accent)),
+        ),
         const SizedBox(height: 18),
         SizedBox(
           width: double.infinity,
@@ -1036,6 +1158,18 @@ class _HomePageState extends State<HomePage> {
               onChanged: (v) => _voice.setEnabled(v),
             ),
           ),
+          if (Installer.supported && !Installer.isInstalled)
+            ListTile(
+              leading: const Icon(Icons.install_desktop, color: GcsUi.accent),
+              title: Text(Platform.isWindows ? 'Add to Start menu' : 'Add to app menu',
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+              subtitle: const Text('Install, so you can find it in search',
+                  style: TextStyle(color: GcsUi.muted, fontSize: 12)),
+              onTap: () {
+                Navigator.pop(context);
+                _offerInstall(fromMenu: true);
+              },
+            ),
           ListTile(
             leading: const Icon(Icons.info_outline, color: GcsUi.accent),
             title: const Text('About KDAM GCS',

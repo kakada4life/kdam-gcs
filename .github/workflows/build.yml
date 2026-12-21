@@ -22,17 +22,39 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: flutter build windows --release
-      - name: Zip
+      - name: Zip (portable, extract before running)
         shell: pwsh
-        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath kdam_gcs-windows.zip
+        run: |
+          Set-Content -Path build/windows/x64/runner/Release/README-FIRST.txt -Value @(
+            'KDAM GCS portable build',
+            '',
+            'Extract the WHOLE zip first (right-click > Extract All), then run kdam_gcs.exe',
+            'from the extracted folder. Running it from inside the zip does not work.',
+            'On first run the app offers to add itself to the Start menu.',
+            'Prefer an installer? Use KDAM_GCS_Setup.exe from the same release.')
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath kdam_gcs-windows.zip
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          Remove-Item build/windows/x64/runner/Release/README-FIRST.txt
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $ver = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$ver" windows\installer\kdam_gcs.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item build\installer\KDAM_GCS_Setup.exe KDAM_GCS_Setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: kdam_gcs-windows
-          path: kdam_gcs-windows.zip
+          path: |
+            kdam_gcs-windows.zip
+            KDAM_GCS_Setup.exe
       - if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: kdam_gcs-windows.zip
+          files: |
+            kdam_gcs-windows.zip
+            KDAM_GCS_Setup.exe
 
   linux:
     runs-on: ubuntu-22.04

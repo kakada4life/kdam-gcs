@@ -6,7 +6,7 @@ typedef MavMessageCallback = void Function(Map<String, dynamic> msg);
 
 class MavLinkStreamParser {
   final MavMessageCallback _out;
-  List<int> _buffer = [];
+  final List<int> _buffer = [];
   int _curSys = 0, _curComp = 0; // sender of the packet being decoded
 
   MavLinkStreamParser({required MavMessageCallback onMessage}) : _out = onMessage;
@@ -96,11 +96,14 @@ class MavLinkStreamParser {
 
 
   void feed(Uint8List data) {
+    // Work with a read index and drop consumed bytes once per call
+    // (removing them after every packet copied the whole buffer each time).
     _buffer.addAll(data);
-    while (_buffer.length > 8) {
+    int pos = 0;
+    while (_buffer.length - pos > 8) {
       // find either v1 (0xFE) or v2 (0xFD) start byte
       int start = -1;
-      for (int i = 0; i < _buffer.length; i++) {
+      for (int i = pos; i < _buffer.length; i++) {
         if (_buffer[i] == 0xFE || _buffer[i] == 0xFD) {
           start = i;
           break;
@@ -108,14 +111,14 @@ class MavLinkStreamParser {
       }
 
       if (start == -1) {
-        _buffer.clear();
-        return;
+        pos = _buffer.length;
+        break;
       }
-      if (start > 0) _buffer = _buffer.sublist(start);
-      if (_buffer.length < 6) return;
+      pos = start;
+      if (_buffer.length - pos < 6) break;
 
-      final isMavV2 = _buffer[0] == 0xFD;
-      final len = _buffer[1];
+      final isMavV2 = _buffer[pos] == 0xFD;
+      final len = _buffer[pos + 1];
       // Bit 0x01 of incompat_flags (byte index 2 in a v2 header) means this
       // packet is SIGNED, which appends an extra 13-byte signature block
       // after the CRC. Ignoring this made every signed packet look 13
@@ -123,7 +126,7 @@ class MavLinkStreamParser {
       // an incomplete packet and misread the leftover signature bytes as
       // the start of the next message - a very plausible source of the
       // intermittent garbage values we've been chasing.
-      final incompatFlags = isMavV2 ? _buffer[2] : 0;
+      final incompatFlags = isMavV2 ? _buffer[pos + 2] : 0;
       final isSigned = isMavV2 && (incompatFlags & 0x01) != 0;
       if (isSigned) {
         print(
@@ -134,13 +137,14 @@ class MavLinkStreamParser {
       // v2: header=10 + payload + crc(2) [+ signature(13) if signed]
       final packetSize = isMavV2 ? len + 12 + (isSigned ? 13 : 0) : len + 8;
 
-      if (_buffer.length < packetSize) return;
+      if (_buffer.length - pos < packetSize) break;
 
-      final packet = _buffer.sublist(0, packetSize);
-      _buffer = _buffer.sublist(packetSize);
+      final packet = _buffer.sublist(pos, pos + packetSize);
+      pos += packetSize;
 
       _parsePacket(packet, isMavV2: isMavV2, isSigned: isSigned);
     }
+    if (pos > 0) _buffer.removeRange(0, pos);
   }
 
   void _parsePacket(List<int> raw,

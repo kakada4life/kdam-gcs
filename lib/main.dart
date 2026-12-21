@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:io';
 import 'screens/home_page.dart';
+import 'services/installer.dart';
 
-void main() {
+Future<void> main(List<String> args) async {
+  // "Apps & features" > Uninstall runs: kdam_gcs.exe --uninstall
+  if (args.contains('--uninstall')) {
+    await Installer.uninstall();
+    exit(0);
+  }
   WidgetsFlutterBinding.ensureInitialized();
   // Flight screen is designed for landscape, like commercial drone apps.
   SystemChrome.setPreferredOrientations([
