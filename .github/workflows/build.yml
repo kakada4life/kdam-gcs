@@ -12,12 +12,13 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022  # VS 2022: flutter_tts needs /await (removed in VS 2026)
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.44.1  # same as the dev machine
           cache: true
       - run: flutter pub get
       - run: flutter build windows --release
@@ -40,10 +41,11 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.44.1  # same as the dev machine
           cache: true
       - run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libgtk-3-dev libmpv-dev
+          sudo apt-get install -y ninja-build libgtk-3-dev libmpv-dev libasound2-dev
       - run: flutter pub get
       - run: flutter build linux --release
       - run: tar czf kdam_gcs-linux.tar.gz -C build/linux/x64/release/bundle .
@@ -67,6 +69,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.44.1  # same as the dev machine
           cache: true
       - run: flutter pub get
       - run: flutter build apk --release
